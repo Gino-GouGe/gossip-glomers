@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"sync"
@@ -11,7 +12,6 @@ import (
 
 type ServerState struct {
 	data      map[int]struct{}
-	sending   map[int]map[string]bool // track per message sending state for neighbors
 	neighbors []string
 
 	mu sync.Mutex
@@ -20,9 +20,9 @@ type ServerState struct {
 func main() {
 	n := maelstrom.NewNode()
 	ss := ServerState{
-		data:    make(map[int]struct{}),
-		sending: make(map[int]map[string]bool),
+		data: make(map[int]struct{}),
 	}
+
 	n.Handle("broadcast", func(msg maelstrom.Message) error {
 		var body struct {
 			Type    string `json:"type"`
@@ -35,66 +35,31 @@ func main() {
 		ss.mu.Lock()
 		message := body.Message
 		if _, exists := ss.data[message]; exists {
-			// fmt.Printf("[broadcast][Duplicated] Message %v on node %v is duplicated\n", message, n.ID())
-			b := make(map[string]any)
-			b["type"] = "broadcast_ok"
+			log.Printf("[broadcast][Duplicated] Message %v on node %v is duplicated\n", message, n.ID())
 			ss.mu.Unlock()
-			return n.Reply(msg, b)
+			return n.Reply(msg, map[string]any{"type": "broadcast_ok"})
 		}
 
 		ss.data[message] = struct{}{}
-		ss.sending[message] = make(map[string]bool)
-		for _, neighbor := range n.NodeIDs() {
+		log.Printf("[server state] For currNode %v, neighbors are %v\n", n.ID(), ss.neighbors)
+		for _, neighbor := range ss.neighbors {
+			log.Printf("[broadcast][Sending] For currNode %v. Message %v is sending to neighbor %v\n", n.ID(), message, neighbor)
 			if neighbor == n.ID() {
 				continue
 			}
-			ss.sending[message][neighbor] = true
 
 			go func(m int, nb string) {
-
+				backoff := 200 * time.Millisecond
 				for {
-					ss.mu.Lock()
-					isPending, _ := ss.sending[m][nb]
-					// fmt.Printf("[broadcast] Message %v. Node %v sending to %v. Status isPending is %v\n", m, n.ID(), nb, isPending)
-					if !isPending {
-						// fmt.Printf("[broadcast] Sending finished. Message %v. Node %v sending to %v", m, n.ID(), nb)
-						ss.mu.Unlock()
-						break
+					ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+					_, err := n.SyncRPC(ctx, nb, body)
+					cancel()
+					if err == nil {
+						return
 					}
-					ss.mu.Unlock()
-
-					// don't held lock sending RPC
-					n.RPC(nb, body, func(msg maelstrom.Message) error {
-						var body map[string]any
-						if err := json.Unmarshal(msg.Body, &body); err != nil {
-							return err
-						}
-
-						ss.mu.Lock()
-						if body["type"] == "broadcast_ok" {
-							if _, ok := ss.sending[m]; !ok {
-								ss.mu.Unlock()
-								return nil
-							}
-
-							ss.sending[m][nb] = false
-							cnt := 0
-							for _, v := range ss.sending[m] {
-								if !v {
-									cnt++
-								}
-							}
-							if cnt == len(ss.sending[m]) {
-								delete(ss.sending, m)
-							}
-						}
-						ss.mu.Unlock()
-						return nil
-					})
-
-					time.Sleep(20 * time.Millisecond)
+					time.Sleep(backoff)
+					backoff = min(backoff*2, 2*time.Second) // cap it
 				}
-
 			}(message, neighbor)
 
 		}
@@ -129,9 +94,11 @@ func main() {
 		if err := json.Unmarshal(msg.Body, &body); err != nil {
 			return err
 		}
+
 		ss.mu.Lock()
+		defer ss.mu.Unlock()
+
 		ss.neighbors = body.Topology[n.ID()]
-		ss.mu.Unlock()
 		return n.Reply(msg, map[string]any{"type": "topology_ok"})
 	})
 
